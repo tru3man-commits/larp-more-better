@@ -292,6 +292,8 @@ pub fn probe_caps(exe_dir: &Path) -> SystemCaps {
         xess_override.as_deref(),
         larp_gpu::monitor::chosen_refresh_hz(),
     );
+    let openrr_override = std::env::var_os("LARP_OPENRR_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    caps.has_openrr_runtime = larp_settings_core::pipeline::resolve_openrr_runtime(exe_dir, openrr_override.as_deref()).is_some();
     if let Some(dll) = std::env::var_os("LARP_SM86_FG_DLL").filter(|v| !v.is_empty()) {
         caps.has_sm86_fg_dll = Path::new(&dll).is_file();
     }
@@ -528,6 +530,7 @@ pub(super) fn fail_open_caps() -> SystemCaps {
         nvidia_arch: NvidiaArch::Blackwell50,
         vram_mib: 0,
         hags_enabled: true,
+        has_openrr_runtime: false,
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,

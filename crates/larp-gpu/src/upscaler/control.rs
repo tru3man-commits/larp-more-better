@@ -174,10 +174,20 @@ pub(crate) const GRID: i32 = 16;
 /// 4096 no tile is lit.
 pub(crate) const MAX_TILES: i32 = 256;
 
+/// OpenRR is a separate AMD-only RR provider, not permission to expose NGX SR/NR/FG.
+pub(crate) fn openrr_host() -> bool {
+    crate::host::host().is_some_and(|host| openrr_vendor(host.adapter_vendor()))
+}
+
+fn openrr_vendor(vendor: Option<u32>) -> bool {
+    vendor == Some(0x1002)
+}
+
 /// Whether `upscaler` can answer in this run.
 pub(crate) fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => crate::slfg::super_resolution_ready(),
+        DLSS_RR if openrr_host() => crate::openrr::ready() && crate::fsr::ready(crate::ffx::Library::Amd),
         DLSS_RR => crate::slfg::ray_reconstruction_ready(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
@@ -542,7 +552,7 @@ pub(crate) fn selected_for_sampler() -> u32 {
 /// Used by `poolheap` so full-res RGBA8 RT targets stay unpooled (`pooled == false`) even when
 /// booted in SR and switched to RR mid-session without restart.
 pub(crate) fn rr_capable() -> bool {
-    rr_requested() || crate::slfg::ray_reconstruction_ready()
+    rr_requested() || ready(DLSS_RR)
 }
 
 /// Whether DLSS Ray Reconstruction is actively denoising this run (G-buffer watched and not broken).
@@ -873,7 +883,9 @@ pub(crate) fn model_folder() -> Option<String> {
 
 /// Ordered NGX model search directories: `LARP_DLSS_PATH` / `<exe>\dlss` first (so user
 /// overrides win), followed by `<exe>\streamline` (so releases can deduplicate `nvngx_dlss.dll`
-/// and `nvngx_dlssg.dll` without duplicating 66 MB across folders).
+/// and `nvngx_dlssg.dll` without duplicating 66 MB across folders). Root-level
+/// launchers also search the bundled `<exe>\bin\dlss` and `<exe>\bin\streamline`
+/// after all existing locations, without changing their precedence.
 pub(crate) fn model_folders() -> Vec<String> {
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
     model_folders_from(folder_of(std::env::var("LARP_DLSS_PATH").ok()), exe_dir.as_deref())
@@ -898,12 +910,38 @@ pub(crate) fn model_folders_from(env_dir: Option<String>, exe_dir: Option<&std::
         }
     }
     if let Some(base) = exe_dir {
-        let sl = base.join("streamline");
-        if sl.is_dir() {
-            push_unique(sl.display().to_string());
+        for relative in ["streamline", "bin/dlss", "bin/streamline"] {
+            let dir = base.join(relative);
+            if dir.is_dir() {
+                push_unique(dir.display().to_string());
+            }
         }
     }
     dirs
+}
+
+#[cfg(test)]
+#[test]
+fn model_folders_find_bundled_models_after_existing_locations() {
+    let root = std::env::temp_dir().join(format!("larp-bundled-models-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(model_folders_from(None, Some(&root)).is_empty());
+    assert!(model_folders_from(None, None).is_empty());
+    let bundled = root.join("bin/streamline");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::write(bundled.join("nvngx_dlssd.dll"), b"test model").unwrap();
+    assert_eq!(model_folders_from(None, Some(&root)), [bundled.display().to_string()]);
+    for dir in ["dlss", "streamline", "bin/dlss", "override"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let expected = |dirs: &[&str]| dirs.iter().map(|dir| root.join(dir).display().to_string()).collect::<Vec<_>>();
+    assert_eq!(model_folders_from(None, Some(&root)), expected(&["dlss", "streamline", "bin/dlss", "bin/streamline"]));
+    assert_eq!(model_folders_from(Some(root.join("override").display().to_string()), Some(&root)),
+        expected(&["override", "streamline", "bin/dlss", "bin/streamline"]));
+    // Existing explicit-directory precedence and case-insensitive deduplication stay intact.
+    assert_eq!(model_folders_from(Some(bundled.display().to_string()), Some(&root)),
+        expected(&["bin/streamline", "streamline", "bin/dlss"]));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The folder a variable of the value `value` names: none where it is not
@@ -1894,6 +1932,14 @@ pub fn render_hook_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrr_accepts_only_the_actual_amd_vendor() {
+        assert!(openrr_vendor(Some(0x1002)));
+        for vendor in [None, Some(0x10de), Some(0x8086), Some(0)] {
+            assert!(!openrr_vendor(vendor));
+        }
+    }
 
     #[test]
     fn active_label_distinguishes_a_fallback_from_a_pending_selection() {

@@ -385,6 +385,7 @@ pub struct SystemCaps {
     pub nvidia_arch: NvidiaArch,
     pub vram_mib: u32,
     pub hags_enabled: bool,
+    pub has_openrr_runtime: bool,
     pub has_streamline_dll: bool,
     pub has_dlssg_dll: bool,
     pub has_mfg_unlocker_dll: bool,
@@ -401,6 +402,7 @@ pub struct SystemCaps {
 /// Pure filesystem DLL probe result for a runtime `bin/` directory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct InstallDllProbe {
+    pub has_openrr_runtime: bool,
     pub has_streamline_interposer: bool,
     pub has_streamline_common: bool,
     pub has_streamline_dlssg: bool,
@@ -491,6 +493,7 @@ pub fn probe_install_dlls_with_overrides(
         }
     });
     InstallDllProbe {
+        has_openrr_runtime: resolve_openrr_runtime(bin_dir, None).is_some(),
         has_streamline_interposer: has_sl(STREAMLINE_REQUIRED_DLLS[0]),
         has_streamline_common: has_sl(STREAMLINE_REQUIRED_DLLS[1]),
         has_streamline_dlssg: has_sl(STREAMLINE_REQUIRED_DLLS[2]),
@@ -519,6 +522,26 @@ pub fn probe_install_dlls_with_overrides(
             || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"]),
         has_external_dlss5_override_dir: nr_override,
     }
+}
+
+/// Resolves a complete layout without loading code. Explicit overrides never fall through.
+pub fn resolve_openrr_runtime(exe_dir: &Path, override_path: Option<&Path>) -> Option<std::path::PathBuf> {
+    fn at(path: &Path) -> Option<std::path::PathBuf> {
+        let names = ["OpenNrRrRuntime.dll", "OpenNRRRuntime.dll"];
+        let (dir, exact) = if path.is_file() {
+            let name = path.file_name()?.to_str()?;
+            if !names.iter().any(|supported| name.eq_ignore_ascii_case(supported)) { return None; }
+            (path.parent()?, Some(path.to_path_buf()))
+        } else { (path, None) };
+        if !dir.join("opennr-rr").join("shaders").is_dir() { return None; }
+        exact.or_else(|| names.iter().map(|name| dir.join(name)).find(|dll| dll.is_file()))
+    }
+    if let Some(path) = override_path.filter(|path| !path.as_os_str().is_empty()) { return at(path); }
+    [exe_dir.join("openrr"), exe_dir.join("bin").join("openrr")].iter().find_map(|dir| at(dir))
+}
+
+pub fn probe_openrr_runtime(path: &Path) -> bool {
+    resolve_openrr_runtime(Path::new(""), Some(path)).is_some()
 }
 
 /// The two libraries required by XeSS frame generation.
@@ -595,6 +618,7 @@ pub fn normalize_caps(probe: &RawHardwareProbe) -> SystemCaps {
         hags_enabled: probe
             .hags_registry_value
             .unwrap_or(probe.is_windows_11_or_newer),
+        has_openrr_runtime: d.has_openrr_runtime,
         has_streamline_dll,
         has_dlssg_dll: d.has_dlssg_dll,
         has_mfg_unlocker_dll: d.has_external_mfg_dll
@@ -641,6 +665,7 @@ pub fn caps_from_facts(facts: &RawSystemFacts) -> SystemCaps {
         hags_enabled: facts
             .hags_registry_value
             .unwrap_or(facts.is_windows_11_or_newer),
+        has_openrr_runtime: false,
         has_streamline_dll: facts.has_streamline_interposer && facts.has_streamline_dlssg,
         has_dlssg_dll: facts.has_dlssg_dll,
         has_mfg_unlocker_dll: facts.has_external_mfg_dll || facts.nvidia_arch == NvidiaArch::Ada40,
@@ -936,6 +961,13 @@ struct FrameGeneration {
     sm86: bool,
 }
 
+fn openrr_rr_active(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
+    caps.gpu_vendor == GpuVendor::Amd
+        && caps.has_openrr_runtime
+        && intent.upscaler == Upscaler::Dlss
+        && intent.ray_reconstruction
+}
+
 fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGeneration {
     let requested = intent.fg_multiplier;
     let backend = if intent.fg_backend == FgBackend::Auto {
@@ -957,7 +989,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
     let disable = || intent.fix(FG_MULT, FixPatch::SetFgMultiplier(FgMultiplier::Off));
     let upscaling = match intent.upscaler {
         Upscaler::Off => false,
-        Upscaler::Dlss => caps.rtx(),
+        Upscaler::Dlss => caps.rtx() || openrr_rr_active(intent, caps),
         _ => true,
     };
     if !upscaling {
@@ -1119,7 +1151,8 @@ fn resolve_nr(intent: &PipelineIntent, caps: &SystemCaps, dlss: bool) -> Feature
 /// Resolve settings against an already collected capability snapshot.
 pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> EffectivePipeline {
     let upscale_token = intent.upscaler.as_str();
-    let mut upscaler = if intent.upscaler == Upscaler::Dlss && !caps.rtx() {
+    let openrr = openrr_rr_active(intent, caps);
+    let mut upscaler = if intent.upscaler == Upscaler::Dlss && !caps.rtx() && !openrr {
         FeatureTruth::blocked(
             upscale_token,
             "Select FSR or XeSS. DLSS requires an NVIDIA RTX GPU",
@@ -1128,8 +1161,8 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
     } else {
         FeatureTruth::resolved(upscale_token, upscale_token, None)
     };
-    let dlss = upscaler.effective == "dlss";
-    let mut ray_reconstruction = if intent.ray_reconstruction && !dlss {
+    let dlss = upscaler.effective == "dlss" && caps.rtx();
+    let mut ray_reconstruction = if intent.ray_reconstruction && !(dlss || openrr) {
         let fix = if caps.rtx() {
             intent.fix(UPSCALER, FixPatch::SetUpscaler(Upscaler::Dlss))
         } else {
@@ -1273,6 +1306,186 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrr_only_unlocks_amd_rr_with_dlss_selected() {
+        let mut intent = PipelineIntent { upscaler: Upscaler::Dlss, ray_reconstruction: true, dlss_nr: true, ..Default::default() };
+        let mut caps = SystemCaps { gpu_vendor: GpuVendor::Amd, has_openrr_runtime: true, ..Default::default() };
+        let resolved = resolve_pipeline(&intent, &caps);
+        assert_eq!(resolved.upscaler.effective, "dlss");
+        assert_eq!(resolved.ray_reconstruction.effective, "on");
+        assert_eq!(resolved.dlss5_nr.effective, "off");
+        assert!(!matches!(resolved.fg_backend, FgBackend::DlssStreamline | FgBackend::DlssNgx));
+        intent.ray_reconstruction = false;
+        assert_eq!(resolve_pipeline(&intent, &caps).upscaler.effective, "off");
+        intent.ray_reconstruction = true;
+        for vendor in [GpuVendor::Intel, GpuVendor::Other] {
+            caps.gpu_vendor = vendor;
+            assert_eq!(resolve_pipeline(&intent, &caps).ray_reconstruction.effective, "off");
+        }
+        caps.gpu_vendor = GpuVendor::Amd;
+        caps.has_openrr_runtime = false;
+        assert_eq!(resolve_pipeline(&intent, &caps).ray_reconstruction.effective, "off");
+        caps.has_openrr_runtime = true;
+        for upscaler in [Upscaler::Fsr, Upscaler::Xess, Upscaler::DittoSr, Upscaler::Off] {
+            intent.upscaler = upscaler;
+            assert_eq!(resolve_pipeline(&intent, &caps).ray_reconstruction.effective, "off");
+        }
+    }
+
+    #[test]
+    fn openrr_rr_keeps_auto_fsr_2x_on_amd() {
+        let intent = PipelineIntent {
+            upscaler: Upscaler::Dlss,
+            ray_reconstruction: true,
+            fg_backend: FgBackend::Auto,
+            fg_multiplier: FgMultiplier::X2,
+            latency_mode: LatencyMode::Off,
+            ..Default::default()
+        };
+        let caps = normalize_caps(&RawHardwareProbe {
+            vendor_id: Some(0x1002),
+            dlls: InstallDllProbe { has_openrr_runtime: true, ..Default::default() },
+            ..Default::default()
+        });
+        let resolved = resolve_pipeline(&intent, &caps);
+        assert_eq!(resolved.upscaler.effective, "dlss");
+        assert_eq!(resolved.ray_reconstruction.effective, "on");
+        assert_eq!(resolved.fg_backend, FgBackend::Fsr);
+        assert_eq!(resolved.fg_multiplier, FgMultiplier::X2);
+        assert_eq!(resolved.frame_gen.requested, "auto 2x");
+        assert_eq!(resolved.frame_gen.effective, "fsr 2x");
+        assert_eq!(resolved.frame_gen.status, FeatureStatus::Active);
+    }
+
+    #[test]
+    fn openrr_fg_exception_requires_amd_runtime_and_rr() {
+        for gpu_vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other, GpuVendor::Nvidia] {
+            for has_openrr_runtime in [false, true] {
+                for ray_reconstruction in [false, true] {
+                    if gpu_vendor == GpuVendor::Amd && has_openrr_runtime && ray_reconstruction {
+                        continue;
+                    }
+                    let intent = PipelineIntent {
+                        upscaler: Upscaler::Dlss,
+                        ray_reconstruction,
+                        fg_multiplier: FgMultiplier::X2,
+                        ..Default::default()
+                    };
+                    let caps = SystemCaps { gpu_vendor, has_openrr_runtime, ..Default::default() };
+                    let resolved = resolve_pipeline(&intent, &caps);
+                    assert_eq!(resolved.upscaler.effective, "off", "{intent:?} {caps:?}");
+                    assert_eq!(resolved.fg_backend, FgBackend::Off, "{intent:?} {caps:?}");
+                    assert_eq!(resolved.fg_multiplier, FgMultiplier::Off);
+                    assert!(matches!(resolved.frame_gen.status, FeatureStatus::Blocked { .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openrr_rr_does_not_unlock_nvidia_features_or_other_fg_requirements() {
+        let mut intent = PipelineIntent {
+            upscaler: Upscaler::Dlss,
+            ray_reconstruction: true,
+            fg_multiplier: FgMultiplier::X2,
+            dlss_nr: true,
+            sm86_fg: true,
+            mfg_unlocker: MfgUnlocker::On,
+            latency_mode: LatencyMode::FrameWarp,
+            ..Default::default()
+        };
+        let caps = SystemCaps {
+            gpu_vendor: GpuVendor::Amd,
+            has_openrr_runtime: true,
+            hags_enabled: true,
+            has_streamline_dll: true,
+            has_dlssg_dll: true,
+            has_mfg_unlocker_dll: true,
+            has_sm86_fg_dll: true,
+            has_dlss5_fp8: true,
+            has_dlss5_fp16: true,
+            ..Default::default()
+        };
+        let resolved = resolve_pipeline(&intent, &caps);
+        for truth in [&resolved.dlss5_nr, &resolved.sm86_fg, &resolved.mfg_unlocker,
+                      &resolved.latency, &resolved.frame_warp] {
+            assert_eq!(truth.effective, "off");
+            assert!(matches!(truth.status, FeatureStatus::Blocked { .. }));
+        }
+        for fg_backend in [FgBackend::DlssStreamline, FgBackend::DlssNgx, FgBackend::Xess, FgBackend::Off] {
+            intent.fg_backend = fg_backend;
+            let resolved = resolve_pipeline(&intent, &caps);
+            assert_eq!(resolved.upscaler.effective, "dlss");
+            assert_eq!(resolved.ray_reconstruction.effective, "on");
+            assert_eq!(resolved.fg_backend, FgBackend::Off, "{fg_backend:?}");
+            assert_eq!(resolved.fg_multiplier, FgMultiplier::Off);
+            assert!(matches!(resolved.frame_gen.status, FeatureStatus::Blocked { .. }));
+        }
+        intent.fg_backend = FgBackend::Auto;
+        intent.upscaler = Upscaler::Off;
+        let resolved = resolve_pipeline(&intent, &caps);
+        assert_eq!(resolved.ray_reconstruction.effective, "off");
+        assert_eq!(resolved.fg_backend, FgBackend::Off);
+        assert!(matches!(resolved.frame_gen.status, FeatureStatus::Blocked { .. }));
+    }
+
+    #[test]
+    fn openrr_runtime_does_not_change_nvidia_fg_behavior() {
+        for nvidia_arch in [NvidiaArch::Blackwell50, NvidiaArch::Ada40, NvidiaArch::Ampere30,
+                            NvidiaArch::Turing20, NvidiaArch::Older, NvidiaArch::None] {
+            for ray_reconstruction in [false, true] {
+                let mut caps = SystemCaps {
+                    gpu_vendor: GpuVendor::Nvidia,
+                    nvidia_arch,
+                    hags_enabled: true,
+                    has_streamline_dll: true,
+                    has_dlssg_dll: true,
+                    ..Default::default()
+                };
+                let mut intent = PipelineIntent {
+                    upscaler: Upscaler::Dlss,
+                    ray_reconstruction,
+                    fg_multiplier: FgMultiplier::X2,
+                    ..Default::default()
+                };
+                let expected_auto = if caps.native_fg() { FgBackend::DlssStreamline }
+                    else if caps.rtx() { FgBackend::Fsr } else { FgBackend::Off };
+                assert_eq!(resolve_pipeline(&intent, &caps).fg_backend, expected_auto);
+                for backend in [FgBackend::Auto, FgBackend::Fsr, FgBackend::DlssStreamline, FgBackend::DlssNgx] {
+                    intent.fg_backend = backend;
+                    caps.has_openrr_runtime = false;
+                    let without = resolve_pipeline(&intent, &caps);
+                    caps.has_openrr_runtime = true;
+                    assert_eq!(resolve_pipeline(&intent, &caps), without, "{intent:?} {caps:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openrr_probe_and_loader_share_defaults_and_exact_override() {
+        let root = std::env::temp_dir().join(format!("larp-v090-openrr-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("bin/openrr");
+        std::fs::create_dir_all(dir.join("opennr-rr/shaders")).unwrap();
+        let first = dir.join("OpenNrRrRuntime.dll");
+        let exact = dir.join("OpenNRRRuntime.dll");
+        std::fs::write(&first, []).unwrap();
+        std::fs::write(&exact, []).unwrap();
+        assert_eq!(resolve_openrr_runtime(&root, None), Some(first.clone()));
+        assert_eq!(resolve_openrr_runtime(&root.join("bin"), None), Some(first.clone()));
+        assert_eq!(resolve_openrr_runtime(&root, Some(&exact)), Some(exact));
+        assert!(resolve_openrr_runtime(&root, Some(&root.join("missing"))).is_none());
+        let unrelated = dir.join("unrelated.dll");
+        std::fs::write(&unrelated, []).unwrap();
+        assert!(resolve_openrr_runtime(&root, Some(&unrelated)).is_none());
+        assert!(probe_install_dlls(&root, None, None).has_openrr_runtime);
+        std::fs::remove_dir_all(dir.join("opennr-rr/shaders")).unwrap();
+        assert!(resolve_openrr_runtime(&root, None).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
 
     #[test]
     fn absent_hags_uses_the_windows_default() {

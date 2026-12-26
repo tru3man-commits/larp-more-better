@@ -5228,3 +5228,117 @@ fn an_install_conflict_accepts_an_empty_folder_and_explains_a_missing_package() 
     assert_eq!(restart_target(&mut app)?, chosen.join(setup::LAUNCHER_EXE));
     Ok(())
 }
+
+fn check_combined(a: &mut AppState, root: &Path) -> Result<()> {
+    a.flush()?;
+    let saved = std::fs::read_to_string(root.join("lmb.toml"))?;
+    assert!(!saved.contains("dlss-rr"));
+    assert!(saved.contains(r#"upscaler = "dlss""#));
+    assert!(saved.contains("ray_reconstruction = true"));
+    a.reload_cfg();
+    assert_eq!(a.row_value(key("upscaler")), "dlss-rr");
+    assert!(a.value_label(key("upscaler")).starts_with("DLSS + Ray Reconstruction"));
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_ps5_pro_round_trip() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.preset(0)?;
+    check_combined(&mut a, d.path())?;
+    assert_eq!(a.active_preset(), "ps5_pro");
+    assert_eq!(a.row_value(key("upscaler_mode")), "balanced");
+    assert_eq!(a.row_value(key("fg_backend")), "auto");
+    assert_eq!(a.row_value(key("fg_multiplier")), "2x");
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_from_off() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.set_row(key("upscaler"), "off")?;
+    a.set_row(key("upscaler"), "dlss-rr")?;
+    check_combined(&mut a, d.path())
+}
+
+#[test]
+fn openrr_selector_plain_backends_clear_rr() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    for backend in ["dlss", "fsr", "xess", "dittosr", "off"] {
+        a.set_row(key("upscaler"), "dlss-rr")?;
+        a.set_row(key("upscaler"), backend)?;
+        a.flush()?;
+        a.reload_cfg();
+        assert_eq!(a.row_value(key("upscaler")), backend);
+        assert_eq!(a.row_value(key("ray_reconstruction")), "off");
+    }
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_off_stays_off() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.preset(0)?;
+    a.set_row(key("upscaler"), "off")?;
+    a.set_row(key("gamma"), "22")?;
+    a.flush()?;
+    a.reload_cfg();
+    assert_eq!(a.row_value(key("upscaler")), "off");
+    assert_eq!(a.row_value(key("ray_reconstruction")), "off");
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_cycle() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Graphics);
+    let i = key("upscaler");
+    a.set_row(i, "dlss")?;
+    for (dir, expected) in [(1, "dlss-rr"), (1, "fsr"), (-1, "dlss-rr"), (-1, "dlss")] {
+        a.row_activate(i, dir, None)?;
+        assert_eq!(a.row_value(i), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_detection() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let i = key("upscaler");
+    a.set_row(i, "dlss-rr")?;
+    let dir = d.path().join("bin/openrr");
+    a.cfg.overrides.insert("LARP_OPENRR_DIR".into(), dir.display().to_string());
+    a.hw.vendor = Some(0x1002);
+    let plain = "DLSS + Ray Reconstruction";
+    std::fs::create_dir_all(dir.join("opennr-rr/shaders"))?;
+    assert_eq!(a.value_label(i), plain);
+    std::fs::write(dir.join("OpenNrRrRuntime.dll"), b"fixture")?;
+    assert_eq!(a.value_label(i), "DLSS + Ray Reconstruction (OpenRR)");
+    assert!(a.choices(i).iter().any(|(v, l)| v == "dlss-rr" && l == &a.value_label(i)));
+    a.hw.vendor = Some(0x10de);
+    assert_eq!(a.value_label(i), plain);
+    Ok(())
+}
+
+#[test]
+fn openrr_selector_overrides() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.set_row(key("upscaler"), "dlss-rr")?;
+    for name in ["LARP_UPSCALER", "LARP_DLSS_RR"] {
+        a.cfg.overrides.insert(name.into(), "off".into());
+        for row in ["upscaler", "ray_reconstruction"] {
+            assert!(!a.enabled(key(row)));
+            assert!(a.set_row(key(row), "off").is_err());
+        }
+        assert_eq!(a.row_value(key("upscaler")), "dlss-rr");
+        a.cfg.overrides.remove(name);
+    }
+    Ok(())
+}

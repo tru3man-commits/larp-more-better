@@ -2,7 +2,9 @@
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
-    println!("cargo:rerun-if-changed=d3d12ma");
+    for file in ["amd.cpp", "flip.h", "ffx_antilag2_dx12.h", "d3d12ma"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -32,6 +34,7 @@ fn main() {
         .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
+        .file("amd.cpp")
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");

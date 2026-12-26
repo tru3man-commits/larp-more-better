@@ -115,6 +115,7 @@ fn hardware() -> [SystemCaps; 6] {
         nvidia_arch: NvidiaArch::Blackwell50,
         vram_mib: 32768,
         hags_enabled: true,
+        has_openrr_runtime: false,
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,

@@ -100,6 +100,8 @@ pub fn system_caps(root: &Path, hw: &discover::Hardware, cfg: &LmbConfig) -> Sys
         nr_override.as_deref(),
         xess_override.as_deref(),
     );
+    let openrr_override = override_path(root, &cfg.overrides, "LARP_OPENRR_DIR");
+    dlls.has_openrr_runtime = pipeline::resolve_openrr_runtime(&root.join("bin"), openrr_override.as_deref()).is_some();
     if let Some(dll) = override_path(root, &cfg.overrides, "LARP_SM86_FG_DLL") {
         dlls.has_sm86_fg_dll = dll.is_file();
     }
@@ -372,6 +374,7 @@ mod tests {
             nvidia_arch,
             vram_mib: 8192,
             hags_enabled: true,
+            has_openrr_runtime: false,
             has_streamline_dll: true,
             has_dlssg_dll: true,
             has_mfg_unlocker_dll,

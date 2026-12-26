@@ -469,20 +469,29 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
     Ok(beside.display().to_string())
 }
 
+/// Resolve only an existing loader. An explicit override never falls back to a bundled copy.
+fn amd_library_path(exe_dir: Option<&std::path::Path>, override_dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
+    if let Some(dir) = override_dir {
+        let dll = dir.join(LOADER);
+        return if dll.is_file() { Ok(dll) } else { Err(format!("no {} (LARP_FSR_PATH override)", dll.display())) };
+    }
+    let base = exe_dir.ok_or("the executable's folder is not known")?;
+    [base.join("fsr").join(LOADER), base.join("bin/fsr").join(LOADER)]
+        .into_iter()
+        .find(|dll| dll.is_file())
+        .ok_or_else(|| "LARP_FSR_PATH unset (and no FidelityFX loader in fsr\\ or bin\\fsr\\ beside the executable)".to_owned())
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
-            let folder = match named("LARP_FSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("fsr")?,
-            };
-            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("LARP_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
-                return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
-            }
-            Ok(dll)
+            let exe = std::env::current_exe().ok();
+            let override_dir = named("LARP_FSR_PATH").map(std::path::PathBuf::from);
+            amd_library_path(exe.as_deref().and_then(std::path::Path::parent), override_dir.as_deref())
+                .map(|dll| dll.display().to_string())
         }
         Library::Ditto => {
             let folder = match named("LARP_DITTOSR_PATH") {
@@ -555,6 +564,40 @@ fn load_exports(library: Library) -> Result<Api, String> {
 #[cfg(test)]
 mod tests {
     use super::attempts;
+
+    #[test]
+    fn amd_library_path_preserves_precedence_and_fails_closed_on_overrides() {
+        let root = std::env::temp_dir().join(format!("larp-bundled-fsr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let resolve = |dir| super::amd_library_path(Some(&root), dir);
+        assert!(resolve(None).is_err());
+        assert!(super::amd_library_path(None, None).is_err());
+        let bundled = root.join("bin/fsr/amd_fidelityfx_loader_dx12.dll");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"test loader").unwrap();
+        assert_eq!(resolve(None).unwrap(), bundled);
+        let legacy = root.join("fsr/amd_fidelityfx_loader_dx12.dll");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        assert_eq!(resolve(None).unwrap(), bundled); // A folder without its loader is not usable.
+        std::fs::write(&legacy, b"test loader").unwrap();
+        assert_eq!(resolve(None).unwrap(), legacy);
+        let override_dir = root.join("override");
+        assert!(resolve(Some(&override_dir)).is_err());
+        std::fs::create_dir_all(&override_dir).unwrap();
+        assert!(resolve(Some(&override_dir)).is_err());
+        let explicit = override_dir.join("amd_fidelityfx_loader_dx12.dll");
+        std::fs::write(&explicit, b"test loader").unwrap();
+        assert_eq!(resolve(Some(&override_dir)).unwrap(), explicit);
+        assert_eq!(super::amd_library_path(None, Some(&override_dir)).unwrap(), explicit);
+        assert!(resolve(Some(&explicit)).is_err()); // The override is a directory, not a DLL.
+        std::fs::remove_file(&explicit).unwrap();
+        assert!(resolve(Some(&override_dir)).is_err()); // Never silently use either default.
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(resolve(None).unwrap(), bundled);
+        std::fs::remove_file(&bundled).unwrap();
+        assert!(resolve(None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn attempts_falls_back_from_default_or_asked_to_3x_providers() {

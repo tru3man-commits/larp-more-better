@@ -216,6 +216,7 @@ pub fn rtx_50_caps() -> SystemCaps {
         nvidia_arch: NvidiaArch::Blackwell50,
         vram_mib: 32_768,
         hags_enabled: true,
+        has_openrr_runtime: false,
         has_streamline_dll: true,
         has_dlssg_dll: true,
         has_mfg_unlocker_dll: true,

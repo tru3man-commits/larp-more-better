@@ -1288,6 +1288,9 @@ impl AppState {
     fn edit(&mut self, note: &str, change: impl FnOnce(&mut LmbConfig)) -> Result<()> {
         self.require_settings_writer()?;
         self.sync_external_if_clean()?;
+        self.edit_synced(note, change)
+    }
+    fn edit_synced(&mut self, note: &str, change: impl FnOnce(&mut LmbConfig)) -> Result<()> {
         change(&mut self.cfg);
         self.pending = Some(Instant::now() + Duration::from_millis(250));
         self.note = note.into();
@@ -1678,6 +1681,12 @@ impl AppState {
             && (self.raw_tweaks || ROWS[i].section != Section::Raw)
     }
     fn overridden(&self, i: usize) -> bool {
+        // The selector and RR toggle share the same override boundary.
+        let i = if ROWS[i].key == "upscaler" {
+            rows::index("ray_reconstruction")
+        } else {
+            i
+        };
         match ROWS[i].source {
             SearchHit::Setting(def) => frontier::override_for(def, &self.cfg.overrides).is_some(),
             SearchHit::RawBlock(_) => false,
@@ -1813,14 +1822,41 @@ impl AppState {
                 )
                 .collect();
         }
-        ROWS[i].choices()
+        let mut choices = ROWS[i].choices();
+        if ROWS[i].key == "upscaler"
+            && let Some(at) = choices.iter().position(|(v, _)| v == "dlss")
+        {
+            choices.insert(at + 1, ("dlss-rr".into(), self.rr_label().into()));
+        }
+        choices
+    }
+    fn rr_label(&self) -> &'static str {
+        if self.hw.vendor == Some(0x1002)
+            && frontier::system_caps(&self.root, &self.hw, &self.cfg).has_openrr_runtime
+        {
+            "DLSS + Ray Reconstruction (OpenRR)"
+        } else {
+            "DLSS + Ray Reconstruction"
+        }
+    }
+    fn row_value(&self, i: usize) -> String {
+        let raw = ROWS[i].value(&self.settings);
+        if ROWS[i].key == "upscaler" && raw == "dlss"
+            && self.settings.get("graphics", "ray_reconstruction").and_then(LmbValue::as_bool) == Some(true)
+        {
+            return "dlss-rr".into();
+        }
+        raw
     }
     pub(crate) fn value_label(&self, i: usize) -> String {
         let row = ROWS[i];
         if matches!(row.kind, Kind::Preset) {
             return self.preset_label();
         }
-        let raw = row.value(&self.settings);
+        let raw = self.row_value(i);
+        if row.key == "upscaler" && raw == "dlss-rr" {
+            return self.rr_label().into();
+        }
         if matches!(row.kind, Kind::Monitor) {
             return self
                 .choices(i)
@@ -1832,9 +1868,20 @@ impl AppState {
     }
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
-        ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
-        let note = format!("{} · {}", row.title, row.label(v));
-        self.edit(&note, |cfg| {
+        let combined = row.key == "upscaler" && v == "dlss-rr";
+        self.require_settings_writer()?;
+        self.sync_external_if_clean()?;
+        ensure!(self.enabled(i) && (combined || row.accepts(v)), "Setting unavailable");
+        let label = if combined { self.rr_label().into() } else { row.label(v) };
+        let note = format!("{} · {}", row.title, label);
+        self.edit_synced(&note, |cfg| {
+            if row.key == "upscaler" {
+                cfg.edit_document(|doc| {
+                    doc.set("graphics", "upscaler", if combined { "dlss" } else { v });
+                    doc.set("graphics", "ray_reconstruction", LmbValue::Bool(combined));
+                });
+                return;
+            }
             row.set(cfg, v);
             if row.key == "prewarm_tier" {
                 cfg.meta.smart_prewarm_offered = true;
@@ -1847,7 +1894,7 @@ impl AppState {
             "Setting unavailable"
         );
         let row = ROWS[i];
-        let current = row.value(&self.settings);
+        let current = self.row_value(i);
         match row.kind {
             Kind::Toggle => self.set_row(i, if current == "on" { "off" } else { "on" }),
             Kind::Slider { min, max, step, .. } => {

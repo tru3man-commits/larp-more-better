@@ -76,6 +76,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+pub mod openrr;
 pub use crate::upscaler::control as dlss;
 pub mod upscaler;
 pub mod dlssfg;
@@ -189,6 +190,7 @@ mod test_images;
 mod uber_dump;
 mod uber_guard;
 mod uber_spec;
+mod amd;
 pub mod reflex;
 pub mod regions;
 mod residency;

@@ -1,28 +1,46 @@
-# Larp More Better v0.9.0 — Moonshot
+# Larp More Better v0.9.0 Moonshot · AMD OpenRR
 
-General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.
+This experimental Windows x64 fork integrates OpenRR 0.2.3, AMD Anti-Lag 2 and AMD driver frame pacing with FSR frame generation. It is based on [Moonshot v0.9.0](https://github.com/larp-more-better/larp-more-better/commit/8f4174a289bdd4fb2d58dfbc92d0ca387393f826).
 
-[Download for Windows x64](https://github.com/larp-more-better/larp-more-better/releases/download/v0.9.0/LarpMoreBetter-0.9.0-Moonshot.zip) | [Release notes](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.9.0) | [GitHub mirror](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.9.0) | [GPL-3.0 corresponding source](https://git.gtahub.st/larp-more-better/larp-more-better/archive/v0.9.0.zip) | [Credits and build lineage](CREDITS.md)
+[Example settings](openrr-amd.toml) · [Local launch script](Launch-OpenRR.cmd) · [Credits](CREDITS.md) · [License](LICENSE)
 
-> **No proprietary title files or copyrighted game assets are included.** You must supply your own legally owned Xbox Series (GDK) title directory.
+**Set quality before launch.** Changing Ray Reconstruction quality during gameplay has caused a GPU hang (DXGI device removal and DRED device hang). The cause is unresolved.
 
-## Installation
+## Build
 
-Extract the package to a new folder on an NTFS drive and open
-larp-launcher.exe. Native Setup opens when the game files are not ready yet.
-1. Select Choose Source Folder and pick the title files you legally own.
-2. Check the install folder and free space, then select Prepare to Play.
-   Setup creates larp.exe in the install folder.
-3. Let setup finish the texture packs, then press Play.
-Settings unlock once the game files are ready.
+Use the upstream Moonshot build prerequisites and a Visual Studio x64 developer prompt with Rust 1.98.1. From the repository root, run these commands.
 
+```bat
+git submodule update --init --recursive
+cargo +1.98.1 build --release --locked -p larp --lib
+cargo +1.98.1 build --release --manifest-path launcher\Cargo.toml -p larp-launcher
+```
 
-## Source
+## Set up a separate Moonshot installation
 
-The root workspace contains the runtime and shader baker. The desktop launcher is in [launcher](launcher/). The converter, texture baker, HAL and setup tools are in [tools](tools/). Run `git submodule update --init --recursive` before building the texture baker.
+1. Use a prepared [v0.9.0 installation](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.9.0) with your own legally obtained title files. Back up the settings and binaries. This branch supplies source and configuration examples. Obtain the runtime dependencies separately.
+2. Copy `target\release\larp_runtime.dll` into the installation root and `tools\`. Copy `launcher\target\release\larp-launcher.exe` and `Launch-OpenRR.cmd` to the root. Use the runtime compiler with this build. The original release manifest describes the upstream binaries.
+3. Place OpenRR 0.2.3 at `bin\openrr\OpenNrRrRuntime.dll` with its `bin\openrr\opennr-rr\shaders\` directory. Put a compatible `nvngx_dlssd.dll` in `bin\streamline\` and the AMD FidelityFX loader, upscaler and frame generation DLLs in `bin\fsr\`.
+4. Merge the keys in [openrr-amd.toml](openrr-amd.toml) into the matching sections of your existing `lmb.toml`. Keep your own setup and game path. Run `Launch-OpenRR.cmd` from the installation root. It uses the adjacent configuration, local data and cache, and the configured game directory.
 
-## Integrity and credits
+## How the settings work
 
-`larp-frontier` is the base repository for `larp-more-better` and was built by [CuddlyBlanket](https://git.gtahub.st/cuddlyblanket/larp-frontier) under GPL-3.0-or-later. Additional v0.8.0 and v0.8.1 credits include **skodar** (NVIDIA Streamline Frame Generation), **Beer** (varied weather & raw reflection RR), **Vodka** (shader optimizations, fixes, KBM preset), **dualsense-ps5-compatibility / DualSense PS5 Parity / SAxense**, **RenoDX (`clshortfuse`)**, and community contributors (`alfredhermesthethird`, `EmanuelErnesto`, `plt-ops`, `Feroz`, `@Phantom`, `moistman7`, `clank`, `reium`, `dabiin`, `pawl`, `zecadinha`).
+- **DLSS + Ray Reconstruction (OpenRR)** is the AMD compatibility selector. It saves `upscaler = "dlss"` and `ray_reconstruction = true`. The AMD path uses the OpenRR D3D12 ABI v4 directly. OpenRR reads weights from the model DLL. The DLSS model preset changes NVIDIA Super Resolution hints only.
+- **Native** uses full render resolution. The sample uses explicit FSR 2× frame generation. Auto also resolves to FSR 2× when AMD OpenRR is active. FSR can temporarily handle upscaling during OpenRR initialization or when it is unavailable.
+- **Latency Mode Off** disables Reflex. The two independent AMD switches under `[overrides]` take `"1"` to enable or `"0"` to disable. Restart after changing them.
+- **AMD driver pacing** uses the FlipMeter interface for FSR 2× pairs on supported drivers. It requires an eligible foreground window covering the display. The built-in scheduler handles other cases. The FlipMeter interface is experimental and driver-dependent.
 
-See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md) and [THIRD-PARTY.txt](packaging/frontier-launcher/THIRD-PARTY.txt).
+## Verification
+
+A local Radeon RX 9070 XT run logged native 2560×1440 OpenRR processing and FSR 2×. Anti-Lag 2 updates and all three frame markers succeeded. FlipMeter reported successful pacing, briefly disengaged and resumed. These logs confirm activation during that run. Input latency and frame-time improvements were not measured.
+
+Check `logs\openrr.log` for render entries and `logs\play.log.err` for `fg_state`, `AMD AntiLag2` and `AMD FlipMeter`. A FlipMeter result of zero reports successful pacing feedback for the preceding flip. The launcher label indicates runtime detection.
+
+The runtime and launcher release builds passed locally, along with 14 focused OpenRR and pacing tests and 7 launcher selector tests. To repeat the focused tests, run the following from the root.
+
+```bat
+cargo +1.98.1 test --offline --locked -p larp-gpu --features larp-formats/bcpack --lib -- openrr a_lagging_cadence a_picture_is_never_due native_pacer_forces_sync_interval --test-threads=1
+cargo +1.98.1 test --release --config profile.release.package.larp-launcher.debug-assertions=true --manifest-path launcher\Cargo.toml -p larp-launcher --bin larp-launcher openrr_selector_ -- --test-threads=1
+```
+
+The upstream project credits are in [CREDITS.md](CREDITS.md). The AMD Anti-Lag 2 header carries its own license notice. The FlipMeter declarations document the experimental driver interface.

@@ -2252,6 +2252,7 @@ impl RunOutcome {
 }
 
 struct Presenting {
+    amd_meter: crate::amd::Meter,
     swap_chain: IDXGISwapChain3,
     /// Swap-chain-bound dedicated `PresentQueue` (`None` when swap chain is owned by `GRAPHICS`).
     present_queue: Option<Arc<crate::present_queue::PresentQueue>>,
@@ -2575,6 +2576,7 @@ impl Presenting {
             unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let shown_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
+            amd_meter: crate::amd::Meter::new(host, swap_chain.as_raw()),
             swap_chain: swap_chain.clone(),
             present_queue,
             window,
@@ -2867,6 +2869,13 @@ impl Presenting {
                 *batch.made.insert(Instant::now())
             }
         };
+        // Keep the normal deadline unless the driver accepted this FSR pair.
+        if front.shown == Shown::Kept && batch.last == 1
+            && self.configured_generator == Some(Generator::Fsr)
+            && self.amd_meter.take_pair(batch.present)
+        {
+            return Some(Some(Instant::now()));
+        }
         Some(Some(cadence_due(self.cadence, made, front.shown.nth(batch.last), batch.last, batch.step, batch.by)))
     }
 
@@ -2900,6 +2909,8 @@ impl Presenting {
         let Some(batch) = self.batches[slot].as_mut() else { return };
         let pictures = batch.pictures.clone();
         let (eval, frame_id, present) = (batch.eval, reflex_frame_or_active(batch.reflex_frame), batch.present);
+        let ns = (batch.step.as_nanos() * 2).clamp(1, u32::MAX as u128) as u32;
+        let paired = batch.last == 1 && self.configured_generator == Some(Generator::Fsr);
         let warp_batch = batch.warp.take();
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -3076,7 +3087,13 @@ impl Presenting {
                 self.warp_read = self.shown_sent;
             }
         }
-        self.present(host, on_present_queue, frame_id, staged.map(|s| (buffer, s)));
+        let kind = i32::from(matches!(shown, Shown::Generated(_)));
+        let before = || {
+            crate::amd::mark(kind);
+            self.amd_meter.submit(self.swap_chain.as_raw(), buffer.as_raw(), present, ns,
+                if paired { kind } else { -1 });
+        };
+        self.present(host, on_present_queue, frame_id, staged.map(|s| (buffer.clone(), s)), before);
     }
 
     fn restore_warp(&mut self, slot: usize, warp: Option<WarpBatch>) {
@@ -3091,6 +3108,7 @@ impl Presenting {
         on_present_queue: bool,
         frame_id: u64,
         staged: Option<(ID3D12Resource, ID3D12Resource)>,
+        before: impl FnOnce(),
     ) -> bool {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = paced_present_sync_and_flags(crate::host::present_sync_and_flags(false));
@@ -3111,6 +3129,7 @@ impl Presenting {
             }
             // SAFETY: current buffer was written on PresentQueue (either directly or via copy_to_back_for).
             let hr = turn.present_swap_chain_for(frame_id, || unsafe {
+                before();
                 self.swap_chain.Present(sync_interval, flags)
             });
             crate::host::presented(hr);
@@ -3121,7 +3140,10 @@ impl Presenting {
         }
         // SAFETY: the swap chain is owned by GRAPHICS and the current buffer was written there;
         // `with_present` serializes Present calls without stalling graphics queue submissions (#100).
-        let hr = host.with_present(|| unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let hr = host.with_present(|| unsafe {
+            before();
+            self.swap_chain.Present(sync_interval, flags)
+        });
         crate::host::presented(hr);
         crate::overlay::ingame::frame_presented_with(1);
         PRESENTED.fetch_add(1, Relaxed);
@@ -4205,6 +4227,7 @@ fn present_frame(
         clean_idle_inputs();
         return false;
     }
+    crate::amd::mark(2);
     let hudless = crate::hudless::presented(&shown.texture);
     let asked_raw = asked();
     let (generator, count) = wanted();

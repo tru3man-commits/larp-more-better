@@ -101,7 +101,7 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
             "Choose a balance between picture quality and speed, then adjust individual settings below."
         }
         Upscaler => {
-            "Render at a lower resolution and rebuild the full picture to improve frame rate."
+            "On AMD, choose DLSS + Ray Reconstruction to select OpenRR. The OpenRR label confirms runtime detection only. It cannot confirm successful frame processing."
         }
         UpscalerMode => {
             "Choose Quality for a sharper image or Performance for more frames per second."
@@ -113,7 +113,7 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
             "Choose how many frames you see per rendered frame, including the original (2× adds one)."
         }
         RayReconstruction => {
-            "Use DLSS on an RTX card to reduce grain in ray-traced lighting and reflections."
+            "With DLSS selected, enable ray reconstruction for ray-traced lighting and reflections. On AMD this selects OpenRR when installed."
         }
         RtUltra => "Increase the quality of ray-traced effects at the cost of extra graphics work.",
         TextureDetail => {

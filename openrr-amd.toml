@@ -1,0 +1,15 @@
+[display]
+frame_pacing = "manual"
+
+[graphics]
+upscaler = "dlss"
+upscaler_mode = "native"
+ray_reconstruction = true
+rr_mode = "native"
+fg_backend = "fsr"
+fg_multiplier = "2x"
+latency_mode = "off"
+
+[overrides]
+LARP_ANTILAG2 = "1"
+LARP_AMD_PACER = "1"

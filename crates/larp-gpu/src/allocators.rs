@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// The kinds of allocator: direct lists, copy queue lists, and native compute
 /// queue lists (`LARP_REAL_COMPUTE_QUEUE=1`).
@@ -127,6 +128,7 @@ struct State {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
+        crate::openrr::notify_allocator_released(self.allocator.as_raw());
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
     }
 }
@@ -140,6 +142,10 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    pub(crate) fn notify_openrr_reset(&self, list: &ID3D12GraphicsCommandList) {
+        crate::openrr::notify_list_reset(list.as_raw(), self.pooled.allocator.as_raw());
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
@@ -265,6 +271,7 @@ fn free(pooled: Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    crate::openrr::notify_allocator_reset(pooled.allocator.as_raw());
     COUNTS[RESET].fetch_add(1, Relaxed);
     {
         let mut s = lock(&pooled);

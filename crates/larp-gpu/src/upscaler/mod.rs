@@ -3,6 +3,7 @@ pub mod control;
 pub mod hosted_shim;
 pub(crate) mod mask_combine;
 pub(crate) mod ngx;
+mod openrr;
 pub(crate) mod streamline;
 
 use std::cell::RefCell;
@@ -84,6 +85,9 @@ pub struct Evaluated {
 pub(crate) trait PcUpscaler: Send {
     fn phase_count(&self, render: u32, display: u32) -> i32;
     fn record(&mut self, list: &HostList, inputs: &UpscaleInputs<'_>) -> Result<Evaluated, &'static str>;
+    fn record_guided(&mut self, list: &HostList, inputs: &UpscaleInputs<'_>, _guided: Option<&Guided>) -> Result<Evaluated, &'static str> {
+        self.record(list, inputs)
+    }
     fn invalidate_history(&mut self);
     fn vram_bytes(&self) -> u64 {
         0
@@ -225,6 +229,7 @@ impl Native {
         };
         host.log_video_memory("right before the native upscaler is made");
         let made: anyhow::Result<Box<dyn PcUpscaler>> = match kind {
+            DLSS_RR if control::openrr_host() => openrr::OpenRr::new(&host.device, &queue, asked).map(|made| Box::new(made) as _),
             FSR => FsrNativeBackend::new(&host.device, &queue, asked).map(|made| Box::new(made) as _),
             DITTO => DittoNativeBackend::new(&host.device, &queue, asked).map(|made| Box::new(made) as _),
             XESS => XessNativeBackend::new(&host.device, &queue, asked).map(|made| Box::new(made) as _),
@@ -252,6 +257,10 @@ enum Backend {
 impl Backend {
     fn made(kind: u32, config: &ObjectConfig) -> Result<Backend, &'static str> {
         match kind {
+            DLSS_RR if control::openrr_host() => {
+                let exposure = Exposure::of(kind, config, true, !crate::fsr::without_auto_exposure());
+                Native::made(kind, config, exposure).map(Backend::Native)
+            }
             DLSS | DLSS_RR => Ok(Backend::Streamline(Box::new(streamline::Streamline::new(kind == DLSS_RR)))),
             FSR | DITTO | XESS => {
                 let exposure = Exposure::of(kind, config, true, !crate::fsr::without_auto_exposure());
@@ -749,8 +758,9 @@ fn record(slot: &Slot, id: usize, title_list: This, frame: &TitleFrame, at: Mome
     note_frame(&frame);
     let done = match slot.kind.load(Acquire) {
         DLSS => dlss(slot, None, owed, title_list, &frame, at),
+        DLSS_RR if control::openrr_host() => native(slot, DLSS_RR, title_list, &frame, at, guides),
         DLSS_RR => dlss(slot, Some(guides.unwrap_or(Err(SETTINGS_CHANGED))), owed, title_list, &frame, at),
-        kind => native(slot, kind, title_list, &frame, at),
+        kind => native(slot, kind, title_list, &frame, at, None),
     };
     if !done.as_ref().is_some_and(|evaluated| evaluated.reconstructed) {
         streamline::forget_rr_exposure();
@@ -1131,12 +1141,13 @@ fn dispatched(config: &ObjectConfig, frame: &TitleFrame, reset: bool) -> crate::
     }
 }
 
-fn native(slot: &Slot, kind: u32, title_list: This, frame: &TitleFrame, at: Moment) -> Option<Evaluated> {
+fn native(slot: &Slot, kind: u32, title_list: This, frame: &TitleFrame, at: Moment, guides: Guides) -> Option<Evaluated> {
+    let guided = guides.and_then(Result::ok);
     let mut done = None;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        done = natively(slot, kind, list, state, title_list, frame, at);
+        done = natively(slot, kind, list, state, title_list, frame, at, guided.as_ref());
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if done.is_none() {
@@ -1147,6 +1158,7 @@ fn native(slot: &Slot, kind: u32, title_list: This, frame: &TitleFrame, at: Mome
 
 fn native_card_name(kind: u32) -> &'static str {
     match kind {
+        DLSS_RR => "layer: upscaler (OpenRR)",
         FSR => crate::fsr::card_name(Library::Amd),
         DITTO => crate::fsr::card_name(Library::Ditto),
         _ => "layer: upscaler (XeSS)",
@@ -1161,6 +1173,7 @@ fn natively(
     title_list: This,
     frame: &TitleFrame,
     at: Moment,
+    guided: Option<&Guided>,
 ) -> Option<Evaluated> {
     let config = &slot.config;
     let mut object = held(&slot.object);
@@ -1177,13 +1190,17 @@ fn natively(
     list.hold(Box::new(native.shared.clone()));
     let inputs = UpscaleInputs {
         descs: descs.as_ref(),
-        jitter: frame.jitter,
+        jitter: if kind == DLSS_RR { upscaler_jitter(frame) } else { frame.jitter },
         ..inputs_of(config, &found, found.output, frame, at.simulation)
     };
-    let result = list.foreign(|| held(&native.shared).0.record(list, &inputs));
+    let result = list.foreign(|| held(&native.shared).0.record_guided(list, &inputs, guided));
     state.after_foreign(list);
     drop(object);
     let evaluated = result.ok()?;
+    if kind == DLSS_RR {
+        control::note_rr_evaluated(evaluated.reconstructed);
+        control::rr_fell_back((!evaluated.reconstructed).then_some("OpenRR temporarily unavailable; FSR fallback"));
+    }
     if crate::mv_flicker::enabled() {
         crate::mv_flicker::inspect_hdr(
             list,
@@ -1196,7 +1213,7 @@ fn natively(
         );
     }
     crate::dlssfg::dispatched(list, title_list, &dispatched(config, frame, evaluated.reset));
-    if kind == XESS {
+    if kind == XESS || (kind == DLSS_RR && evaluated.reconstructed) {
         let target = crate::sharpen::prepare(list, found.output.as_raw(), frame.output_size, config.hdr, false);
         crate::sharpen::record(list, state, target);
     }

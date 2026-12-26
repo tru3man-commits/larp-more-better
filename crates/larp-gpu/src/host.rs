@@ -11908,6 +11908,9 @@ impl Host {
                 .dynamic_depth_bias
                 .then(|| list.cast::<ID3D12GraphicsCommandList9>().ok())
                 .flatten();
+            if let Some(lease) = &lease {
+                lease.notify_openrr_reset(&list);
+            }
             let recording = HostList {
                 phase: std::sync::atomic::AtomicU8::new(if open { RECORDING } else { RELEASED }),
                 local_shadow: crate::local_shadow::OnList::new(&self.local_shadow),
@@ -18389,6 +18392,7 @@ fn validate_live_dsv_desc(
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        crate::openrr::notify_list_released(self.list.as_raw());
         if bind_pool_on() {
             // Title submissions own their detached lists through completion:
             // the synchronous queue waits, and late flights reach recycle via
@@ -18883,7 +18887,9 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let open = || crate::submitzones::host(|| crate::allocators::open(self.alloc_kind, list));
         if side == LEASE_LIST {
-            self.recorder.replace_main(Some(open()?));
+            let lease = open()?;
+            lease.notify_openrr_reset(list);
+            self.recorder.replace_main(Some(lease));
         } else {
             let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             leases[side] = None;
@@ -26379,7 +26385,11 @@ impl Host {
                     });
                     if copied {
                         larp_core::flight::note_present_call();
-                        let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
+                        let hr = turn.present_swap_chain(|| {
+                            crate::amd::mark(2);
+                            crate::amd::mark(0);
+                            p.swap_chain.Present(sync_interval, flags)
+                        });
                         presented(hr);
                         turn.presented();
                         hr
@@ -26389,7 +26399,11 @@ impl Host {
                     }
                 } else {
                     larp_core::flight::note_present_call();
-                    let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
+                    let hr = self.with_present(|| {
+                        crate::amd::mark(2);
+                        crate::amd::mark(0);
+                        p.swap_chain.Present(sync_interval, flags)
+                    });
                     presented(hr);
                     hr
                 };

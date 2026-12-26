@@ -688,6 +688,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(false);
     };
+    // Validate OpenRR separately from NGX. FSR must also prepare before AMD RR answers.
+    if larp_gpu::adapter_info().is_some_and(|(vendor, _)| vendor == 0x1002) {
+        match larp_hle::openrr::prepare() {
+            Ok(line) => println!("openrr         {line}"),
+            Err(why) => println!("openrr         unavailable: {why}"),
+        }
+    }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
@@ -705,7 +712,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
                 dlss::missing(upscaler, &why);
-                if upscaler == dlss::DLSS {
+                if upscaler == dlss::DLSS && !larp_gpu::adapter_info().is_some_and(|(vendor, _)| vendor == 0x1002) {
                     dlss::missing(dlss::DLSS_RR, &why);
                 }
             }

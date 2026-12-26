@@ -1569,6 +1569,7 @@ fn say_unpaced_boot() {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::amd::tick();
     let api = if crate::pacing::active() {
         TICKS.fetch_add(1, Relaxed);
         paced_tick()
